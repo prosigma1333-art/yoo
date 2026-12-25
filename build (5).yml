@@ -1,0 +1,62 @@
+name: Build Block Valley
+on: [push, workflow_dispatch]
+permissions:
+  contents: write
+concurrency: build-block-valley
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with: { fetch-depth: 0 }
+      - name: Unzip newest game zip and remove old ones
+        run: |
+          shopt -s nullglob
+          games=()
+          for f in *.zip; do
+            if unzip -Z1 "$f" | grep -qx settings.gradle; then
+              games+=("$(git log -1 --format=%ct -- "$f") $f")
+            fi
+          done
+          if [ ${#games[@]} -eq 0 ]; then
+            test -f game/settings.gradle || { echo "No game zip found"; exit 1; }
+            exit 0
+          fi
+          newest=$(printf '%s\n' "${games[@]}" | sort -k1,1n -k2V | tail -1 | cut -d' ' -f2-)
+          echo "Using $newest"
+          for g in "${games[@]}"; do
+            old=${g#* }
+            [ "$old" = "$newest" ] || git rm -q -- "$old"
+          done
+          rm -rf game
+          unzip -q "$newest" -d game
+          rm -rf game/.github
+          git add -A game
+          git config user.name github-actions
+          git config user.email github-actions@users.noreply.github.com
+          git diff --cached --quiet || { git commit -qm "Unzip $newest"; git push -q; }
+      - uses: actions/setup-java@v4
+        with: { distribution: temurin, java-version: 17 }
+      - uses: gradle/actions/setup-gradle@v4
+        with: { gradle-version: '8.9' }
+      - name: Build APK
+        run: gradle -p game assembleDebug
+      - name: Build mods
+        run: |
+          cd game
+          CP=$PWD/app/build/intermediates/javac/debug/compileDebugJavaWithJavac/classes
+          JAR=$ANDROID_HOME/platforms/android-35/android.jar
+          D8=$(ls -d $ANDROID_HOME/build-tools/* | sort -V | tail -1)/d8
+          mkdir -p bvmods
+          for dir in mods/*/; do
+            name=$(basename "$dir"); tmp=$(mktemp -d); mkdir $tmp/classes $tmp/dex
+            javac --release 17 -cp $CP:$JAR -d $tmp/classes $dir*.java
+            $D8 --min-api 24 --lib $JAR --classpath $CP --output $tmp/dex $(find $tmp/classes -name '*.class')
+            cp $dir/mod.txt $tmp/dex/
+            out=$PWD/bvmods/$name.bvmod
+            (cd $tmp/dex && zip -q "$out" classes.dex mod.txt)
+          done
+      - uses: actions/upload-artifact@v4
+        with: { name: BlockValley-apk, path: game/app/build/outputs/apk/debug/app-debug.apk }
+      - uses: actions/upload-artifact@v4
+        with: { name: BlockValley-mods, path: game/bvmods }
